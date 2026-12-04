@@ -178,10 +178,12 @@
   const vendasDoLead = (id) => S.vendas.filter((v) => v.lead_id === id);
 
   /* --------------------------------------------------------------- API */
-  async function api(action, body) {
+  async function api(action, body, opts) {
     const payload = Object.assign({ action, token: S.token }, body || {});
     if (DEMO) return window.DEMO_API(payload);
-    const r = await fetch(CFG.API_URL, { method: 'POST', body: JSON.stringify(payload), headers: { 'Content-Type': 'text/plain;charset=utf-8' } });
+    // keepalive: o pedido continua mesmo se o celular trocar para o WhatsApp no meio
+    const r = await fetch(CFG.API_URL, { method: 'POST', body: JSON.stringify(payload), headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      keepalive: !!(opts && opts.keepalive) });
     const j = await r.json();
     if (!j.ok) {
       if (j.auth) { sair(true); throw new Error('Sua sessão expirou. Entre de novo.'); }
@@ -194,6 +196,11 @@
     if (!d) return;
     if (d.usuario) S.user = d.usuario;
     ['leads', 'vendas', 'produtos', 'mensagens', 'fases', 'usuarios', 'historico'].forEach((k) => { if (d[k]) S[k] = d[k]; });
+    // conversa iniciada que ainda não chegou ao servidor não volta para Inscritos na tela
+    if (d.leads && typeof pendentes !== 'undefined') {
+      const pend = pendentes.ler().map((p) => p.id);
+      S.leads.forEach((l) => { if (l.status === 'novo' && pend.indexOf(l.id) >= 0) l.status = 'tratativa'; });
+    }
     if (d.config) S.config = d.config;
     if (d.links) S.links = d.links;
     if (d.sistema) S.sistema = d.sistema;
@@ -344,7 +351,7 @@
     }
     const meu = (st) => S.leads.filter((l) => l.status === st && (st === 'novo' || l.responsavel_id === S.user.id)).length;
     const itens = [
-      { id: 'novo', rot: 'Inscritos', ic: I.contatos, n: S.leads.filter((l) => l.status === 'novo' && !bloqueado(l)).length },
+      { id: 'novo', rot: 'Inscritos', ic: I.contatos, n: S.leads.filter(meuInscrito).length },
       { id: 'funil', rot: 'Funil', ic: I.funil, n: baseFunil().length },
       { id: 'ganho', rot: 'Compraram', ic: I.trofeu, n: meu('ganho') },
       { id: 'perdido', rot: 'Perdidos', ic: I.xcirc, n: meu('perdido') }
@@ -481,11 +488,18 @@
     </div>`;
 
   /* ------------------------------------------------------ área da atendente */
+  // Inscrito que esta atendente pode chamar: dela ou ainda sem dona (a coordenação vê todos).
+  // Antes a lista mostrava os inscritos das outras atendentes, e o "Iniciar conversa" neles dava erro.
+  function meuInscrito(l) {
+    return l.status === 'novo' && !bloqueado(l) &&
+      (souCoord() || !l.responsavel_id || l.responsavel_id === S.user.id);
+  }
+
   function viewLista(st) {
     const uid = S.user.id;
     const meus = S.leads.filter((l) => l.responsavel_id === uid);
     // quem já é cliente sai dos Inscritos e fica na coluna "Já é cliente" do Funil
-    const base = S.leads.filter((l) => l.status === st && (st === 'novo' ? !bloqueado(l) : l.responsavel_id === uid));
+    const base = S.leads.filter((l) => st === 'novo' ? meuInscrito(l) : (l.status === st && l.responsavel_id === uid));
     const chipsDef = [['todos', 'Todos'], ['quentes', '🔥 Quentes e MQL+'], ['ja_comprou', '★ Já compraram da 4blue'],
       ['diagnostico', 'Fizeram o diagnóstico'], ['sem_diag', 'Sem diagnóstico'], ['historico', 'Já passaram por outra campanha'],
       ['confirmados', 'Confirmaram a abertura']];
@@ -497,6 +511,8 @@
     const lista = aplicaFiltroChip(aplicaBusca(base), S.filtro).sort(ordenar(st));
     const visiveis = lista.slice(0, S.limite);
     const titulos = { novo: 'Inscritos para contatar', ganho: 'Compraram o Combo', perdido: 'Perdidos' };
+    // "Mover vários" dos Inscritos: leva de uma vez para uma fase do Funil (quem já recebeu a mensagem)
+    if (st === 'novo') S._colunas = { __inscritos: { nome: 'Inscritos', ids: lista.map((l) => l.id) } };
     return `
       <div class="resumo">
         <div><b class="num">${meus.filter((l) => l.status === 'tratativa').length}</b><span>Em tratativa</span></div>
@@ -504,7 +520,9 @@
         <div><b class="num">${meus.filter(temDiag).length}</b><span>Com diagnóstico</span></div>
       </div>
       <div class="page-head"><h2>${titulos[st] || 'Leads'}</h2>
-        <div class="acoes"><button class="btn sm ouro" data-act="novo-lead">${I.mais}Lead</button></div></div>
+        <div class="acoes">
+          ${st === 'novo' && lista.length ? `<button class="btn sm line" data-act="mover-varios" data-col="__inscritos">${I.seta}Mover vários para o funil</button>` : ''}
+          <button class="btn sm ouro" data-act="novo-lead">${I.mais}Lead</button></div></div>
       <div class="busca">${I.busca}<input class="input" data-busca placeholder="Buscar nome, empresa, telefone, e-mail" value="${esc(S.busca)}" enterkeyhint="search"></div>
       <div class="chips">${chips}</div>
       ${botoesOrdem()}
@@ -912,15 +930,54 @@
           const txt = m ? monta(m.texto) : '';
           const url = 'https://wa.me/' + waNumero(l.telefone) + (txt ? '?text=' + encodeURIComponent(txt) : '');
           // abre na mesma interação do clique, senão o navegador bloqueia
+          // guarda o pedido antes de abrir o WhatsApp: se a troca de app derrubar a conexão,
+          // o sistema manda de novo quando a página voltar (ver enviarPendentes)
+          pendentes.add(l.id, m ? m.titulo : '');
           if (window.LW_ABRIR_URL) window.LW_ABRIR_URL(url); else window.open(url, '_blank', 'noopener');
-          api('lead.tratativa', { id: l.id, mensagem: m ? m.titulo : '' })
-            .then(() => carregar())
-            .catch((e) => toast(e.message, 'erro'));
+          if (l.status === 'novo') { l.status = 'tratativa'; l.responsavel_id = l.responsavel_id || S.user.id; l.ultima_acao = new Date().toISOString(); }
           fecharSheet();
+          render();
+          enviarPendentes();
         });
       }
     });
   }
+  /* "Iniciar conversa" que ainda não chegou ao servidor. Fica no aparelho até dar certo:
+     no celular, abrir o WhatsApp às vezes corta o pedido e o lead continuava em Inscritos. */
+  const pendentes = {
+    chave: 'bf26_tratativas_pendentes',
+    ler() { try { return JSON.parse(localStorage.getItem(this.chave) || '[]'); } catch (e) { return []; } },
+    gravar(a) { try { localStorage.setItem(this.chave, JSON.stringify(a)); } catch (e) { /* modo anônimo */ } },
+    add(id, mensagem) { const a = this.ler().filter((x) => x.id !== id); a.push({ id, mensagem, em: Date.now() }); this.gravar(a); },
+    tirar(id) { this.gravar(this.ler().filter((x) => x.id !== id)); }
+  };
+  let enviandoPend = false;
+  async function enviarPendentes() {
+    if (enviandoPend) return;
+    const lista = pendentes.ler();
+    if (!lista.length || !S.token) return;
+    enviandoPend = true;
+    let mudou = false;
+    try {
+      for (const p of lista) {
+        try {
+          await api('lead.tratativa', { id: p.id, mensagem: p.mensagem }, { keepalive: true });
+          pendentes.tirar(p.id); mudou = true;
+        } catch (e) {
+          const msg = String(e.message || '');
+          // erro de rede: tenta de novo depois. Recusado pelo sistema: desiste e avisa.
+          if (/fetch|network|rede|Failed|Load failed/i.test(msg)) continue;
+          pendentes.tirar(p.id); mudou = true;
+          const l = S.leads.find((x) => x.id === p.id);
+          toast((l ? l.nome.split(' ')[0] + ': ' : '') + msg, 'erro');
+        }
+      }
+    } finally { enviandoPend = false; }
+    if (mudou) carregar().catch(() => {});
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') enviarPendentes(); });
+  window.addEventListener('online', () => enviarPendentes());
+
   function fmtDataCurta(s) {
     if (!s) return '';
     const d = new Date(s + 'T12:00:00');
@@ -1022,7 +1079,7 @@
         <label class="check mv-todos"><input type="checkbox" id="mv-todos"><span><b>Selecionar todos</b> (${leads.length})</span></label>
         <div class="mv-lista">${leads.map((l) => `
           <label class="mv-item"><input type="checkbox" data-mv="${l.id}">
-            <span class="mv-nome"><b>${esc(l.nome || '—')}</b><span class="small muted">${esc([l.empresa, rel(l.ultima_acao || l.inicio_tratativa)].filter((x) => x && x !== '—').join(' · '))}</span></span>
+            <span class="mv-nome"><b>${esc(l.nome || '—')}</b><span class="small muted">${esc([l.empresa, l.status === 'novo' ? 'Inscreveu-se ' + rel(l.criado_em) : rel(l.ultima_acao || l.inicio_tratativa)].filter((x) => x && x !== '—').join(' · '))}</span></span>
           </label>`).join('')}</div>
         <h3 style="margin:16px 0 8px;font-size:14px">Mover para</h3>
         ${destinos.map((f) => `
@@ -1299,6 +1356,7 @@
       S.view = souCoord() ? 'painel' : 'novo';
       if (souCoord()) await carregar(); else render();
       ligarAtualizacao();
+      enviarPendentes();
     } catch (e) { telaLogin(''); }
   })();
 
